@@ -96,7 +96,6 @@ Official releases are available on the [Releases page](https://github.com/becket
 
 Tiro starts hidden with a tray icon, and an installed copy switches itself on at login so it's there next boot. Both are in Settings if you'd rather not. `Ctrl+Alt+C` opens the panel, and the first dictation downloads a model, about 80 MB.
 
-Nothing is tagged yet, so that page is empty until the first release.
 
 ### Let an agent do it
 
@@ -169,11 +168,13 @@ tiro --cancel   # throw away the recording
 
 Working on Linux, Windows and macOS: dictation, paste at cursor, hotkeys, the panel, the engine and GPU policy, models, vocabulary, transcripts, tray, autostart. Linux and Windows are what I use every day. The macOS port is Trevor Buettgen's work and I don't run it myself, so it gets less of my attention than the other two.
 
-Installers are built for every tagged release. There hasn't been a tagged release yet.
+Installers are built for every tagged release.
 
 ## The name
 
 [Marcus Tullius Tiro](https://en.wikipedia.org/wiki/Marcus_Tullius_Tiro) was Cicero's secretary. He invented a shorthand system so he could write speech down as fast as people talked, which makes him more or less the first dictation software. Two thousand years later, here we are.
+
+If Tiro saves you from a dictation app that fights you for the cursor, a star on GitHub helps other people find it.
 
 ## License
 
