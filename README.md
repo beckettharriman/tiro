@@ -72,7 +72,7 @@ Tiro works out what machine it's on at startup and shows only the settings that 
 | More than one GPU | A Graphics device picker on top |
 | No usable GPU | Runs on the processor; none of the GPU settings show up |
 
-Every bit of GPU work lives in a child process that exits when it's done, because a GPU context held open inside a long lived app keeps that card awake and costs you watts all day. Earlier versions also switched between the GPU and the CPU on the power source; that is gone. It kept the engine in transition on laptops and confused more people than it helped, so now Auto means the GPU when there is one, and the engine stays put.
+The graphics card is used only while you dictate. Every bit of GPU work lives in a child process, because a GPU context held open inside a long lived app keeps that card awake and costs you watts all day. That process starts when you start recording, so it is ready by the time you stop, and it exits as soon as the take is transcribed. Between takes nothing of Tiro's is on the card, and a laptop's discrete GPU is free to power down. Earlier versions also switched between the GPU and the CPU on the power source; that is gone. It kept the engine in transition on laptops and confused more people than it helped, so now Auto means the GPU when there is one, and the engine stays put.
 
 ## Nothing gets lost
 

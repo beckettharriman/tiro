@@ -172,6 +172,7 @@ This applies to Vulkan contexts too, so the port keeps the architecture:
 - Power watcher: 20 s poll; on AC→battery flip kill worker FIRST then load CPU model (lets dGPU sleep in seconds); on battery→AC spawn worker
 - Battery detection: Windows `GetSystemPowerStatus` (ACLineStatus); **PORT:** Linux = `/sys/class/power_supply/*/online` (AC adapters) with "assume battery" as safe default; consider `starship-battery` crate
 - Engine chip reports the ACTUAL device (GPU only while worker alive)
+- **PORT, 0.2:** the worker is on demand. It is spawned when a take starts recording (or an import begins) and stopped when the last take in flight ends, so between takes no process holds a GPU context. A worker kept alive all day pinned the discrete card awake on battery once the AC/battery switch was gone. The chip reads GPU while the engine stands by for the next take, CPU when the worker could not start and the CPU model serves. The 20 s tick only polls the theme and stops a worker nothing is using.
 
 ## 7. Windowing details
 - Panel 400×560 / pill 300×72; both frameless, transparent, fixed-size; opaque fallback colors #1E1E21 (panel) / #1C1C1E (pill)

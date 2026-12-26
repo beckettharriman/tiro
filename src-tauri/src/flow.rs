@@ -53,7 +53,9 @@ pub struct Engine {
     pub transcriber: Option<Arc<Transcriber>>,
     pub worker: Option<Arc<GpuWorker>>,
     pub model_name: String,
-    /// "cpu" | "gpu" — which engine actually serves requests right now.
+    /// "cpu" | "gpu" — which engine serves requests. On "gpu" the worker
+    /// child exists only around a take (see `ensure_device`): `worker` is
+    /// `None` between takes, and nothing of ours holds the graphics card.
     pub device: String,
 }
 
@@ -63,16 +65,17 @@ pub struct Engine {
 #[derive(Clone, Default)]
 pub struct EngineStatus {
     pub model: String,
-    /// "cpu" | "gpu" — the ACTUAL device (worker-alive-checked when the
-    /// snapshot was taken; design rule 8). For an in-flight take this is
-    /// the take-start truth.
+    /// "cpu" | "gpu" — the device takes are served on. "gpu" means the
+    /// worker is alive, or the engine is standing by to start it for the
+    /// next take; a worker that died on its own reads "cpu" (design rule
+    /// 8). For an in-flight take this is the take-start truth.
     pub device: String,
 }
 
 /// Recompute the chip truth from the live engine (caller holds the engine
 /// lock) and store it as the last-known snapshot.
 fn refresh_status(ctx: &AppCtx, engine: &Engine) -> EngineStatus {
-    let gpu = engine.device == "gpu" && engine.worker.as_ref().is_some_and(|w| w.alive());
+    let gpu = engine.device == "gpu" && engine.worker.as_ref().is_none_or(|w| w.alive());
     let status = EngineStatus {
         model: engine.model_name.clone(),
         device: if gpu { "gpu" } else { "cpu" }.into(),
@@ -436,10 +439,16 @@ fn maybe_reprobe_gpu(ctx: &AppCtx) {
         return;
     }
     let mut probe = lock(&ctx.gpu_probe);
-    let due = probe.is_none_or(|t| t.elapsed().as_secs() >= GPU_REPROBE_SECS);
-    if due {
-        *probe = Some(std::time::Instant::now());
-        ctx.gpu_ok.store(true, Ordering::SeqCst); // next load really tests it
+    match *probe {
+        // First look since the GPU was latched off: start the clock. The
+        // failure is seconds old, and a retry now would only repeat it —
+        // in the middle of the take that is waiting on the CPU model.
+        None => *probe = Some(Instant::now()),
+        Some(t) if t.elapsed().as_secs() >= GPU_REPROBE_SECS => {
+            *probe = None;
+            ctx.gpu_ok.store(true, Ordering::SeqCst); // next load really tests it
+        }
+        Some(_) => {}
     }
 }
 
@@ -596,28 +605,115 @@ fn load_engine(ctx: &AppCtx, engine: &mut Engine, target: &str) {
     refresh_status(ctx, engine);
 }
 
-/// `ensure_device`: swap the serving engine to `target` if needed. Healthy
-/// means: the device matches, the model matches the configured one, and
-/// for cpu the model is loaded / for gpu the worker child is ALIVE (a
-/// silently-crashed worker must not count as "already on gpu" or
-/// dictation would dead-end).
+/// `ensure_device`: make `target` the serving engine if it is not already,
+/// without waking a graphics card nobody is using.
+///
+/// THE GPU IS ON DEMAND. For "gpu" this only arms the engine: the worker
+/// child is started by `warm_engine` when a take begins and stopped by
+/// `release_gpu` when the last one ends, so between takes no process of
+/// ours holds a GPU context and a discrete card is free to power down. A
+/// worker held open all day kept the card awake on battery, which is the
+/// very cost the worker process exists to avoid. The one exception is a
+/// model that is not on disk yet: the worker is the one that downloads it,
+/// so it comes up once for that and is released again.
+pub fn ensure_device(app: &AppHandle, target: &str) {
+    switch_engine(app, target, false);
+}
+
+/// A take is starting: bring the GPU worker up in the background while the
+/// user is still talking, so it is ready by the time there is audio to
+/// transcribe. A no-op on the CPU engine.
+pub fn warm_engine(app: &AppHandle) {
+    let app = app.clone();
+    std::thread::spawn(move || ensure_live(&app));
+}
+
+/// Take-time guarantee: when the GPU serves, the worker is alive before
+/// the take reads the engine. Usually `warm_engine` got there first and
+/// this returns at once; otherwise the take waits here for the start. The
+/// CPU engine is left alone: it was loaded when it was chosen, and a
+/// failed load must not turn into a retry on every take.
+fn ensure_live(app: &AppHandle) {
+    let target = resolve_target(&app.state::<AppCtx>());
+    if target == "gpu" {
+        switch_engine(app, target, true);
+    }
+}
+
+/// Whether anything is recording, transcribing or importing right now —
+/// the GPU worker must outlive all of it.
+fn in_use(ctx: &AppCtx) -> bool {
+    ctx.recording.load(Ordering::SeqCst)
+        || ctx.busy.load(Ordering::SeqCst)
+        || ctx.xscribing.load(Ordering::SeqCst)
+        || ctx.importing.load(Ordering::SeqCst)
+}
+
+/// Stop the GPU worker if nothing needs it any more; its exit is what
+/// hands the graphics card back. Blocks on the switch and engine locks, so
+/// background threads only (LOCK LAW above). Checked under the switch
+/// lock: a take that begins meanwhile either is seen here, or finds the
+/// worker gone and starts a fresh one.
+pub fn release_gpu_now(app: &AppHandle) {
+    let ctx = app.state::<AppCtx>();
+    let _switch = lock(&ctx.switch);
+    if in_use(&ctx) {
+        return;
+    }
+    let worker = {
+        let mut engine = lock(&ctx.engine);
+        let worker = engine.worker.take();
+        if worker.is_some() {
+            refresh_status(&ctx, &engine);
+        }
+        worker
+    };
+    if let Some(w) = worker {
+        w.stop();
+        eprintln!("GPU worker stopped (idle).");
+    }
+}
+
+/// `release_gpu_now` off the calling thread, for the hotkey and command
+/// paths that must not wait on the engine.
+pub fn release_gpu(app: &AppHandle) {
+    let app = app.clone();
+    std::thread::spawn(move || release_gpu_now(&app));
+}
+
+/// Swap the serving engine to `target` if needed. Healthy means: the
+/// device matches, the model matches the configured one, and for cpu the
+/// model is loaded / for gpu the worker child is ALIVE when `live` is
+/// asked for (a silently-crashed worker must not count as "already on
+/// gpu" or dictation would dead-end), or simply not running when it is
+/// not.
 ///
 /// The load itself runs with the engine lock RELEASED: switches are
 /// serialized on `AppCtx::switch` instead, so a take or a get_state that
 /// lands during a two-minute worker start is served by whatever is live
-/// (the outgoing CPU model keeps serving while a GPU worker comes up)
 /// rather than queued behind the load. The outgoing worker is stopped
 /// before the replacement load so two workers never hold the GPU at once.
-pub fn ensure_device(app: &AppHandle, target: &str) {
+fn switch_engine(app: &AppHandle, target: &str, live: bool) {
     let ctx = app.state::<AppCtx>();
     let _switch = lock(&ctx.switch);
-    let (want_model, _) = desired_model(&ctx);
+    let (want_model, compute_type) = desired_model(&ctx);
+    // Standing by is only possible with the model on disk (see
+    // `ensure_device`).
+    let standby = target == "gpu"
+        && !live
+        && app_dir()
+            .join("models")
+            .join(transcribe::model_file_name(&want_model, &compute_type))
+            .exists();
     {
         let mut engine = lock(&ctx.engine);
         let healthy = engine.device == target
             && engine.model_name == want_model
             && match target {
-                "gpu" => engine.worker.as_ref().is_some_and(|w| w.alive()),
+                "gpu" => match &engine.worker {
+                    Some(w) => w.alive(),
+                    None => !live,
+                },
                 _ => engine.transcriber.is_some(),
             };
         if healthy {
@@ -629,19 +725,30 @@ pub fn ensure_device(app: &AppHandle, target: &str) {
             // retries on CPU (never-lose-a-take).
             w.stop();
         }
-        // The worker is gone RIGHT NOW: refresh the chip snapshot before
-        // the load, so a mid-load get_state can never claim "GPU" over a
-        // dead worker (design rule 8). A loaded CPU model keeps serving.
-        if engine.device == "gpu" {
-            engine.device = "cpu".into();
-            if engine.transcriber.is_none() {
-                engine.model_name = String::new();
+        if standby {
+            *engine = Engine {
+                transcriber: None,
+                worker: None,
+                model_name: want_model,
+                device: "gpu".into(),
+            };
+            refresh_status(&ctx, &engine);
+        } else {
+            // The worker is gone RIGHT NOW: refresh the chip snapshot
+            // before the load, so a mid-load get_state can never claim
+            // "GPU" over a dead worker (design rule 8). A loaded CPU
+            // model keeps serving.
+            if engine.device == "gpu" {
+                engine.device = "cpu".into();
+                if engine.transcriber.is_none() {
+                    engine.model_name = String::new();
+                }
             }
+            refresh_status(&ctx, &engine);
         }
-        refresh_status(&ctx, &engine);
     }
-    let loaded = bring_up(&ctx, target);
-    {
+    if !standby {
+        let loaded = bring_up(&ctx, target);
         let mut engine = lock(&ctx.engine);
         // The outgoing in-process CPU model (if any) drops here — or, when
         // an in-flight take still holds its Arc, when that take finishes.
@@ -649,33 +756,11 @@ pub fn ensure_device(app: &AppHandle, target: &str) {
         refresh_status(&ctx, &engine);
     }
     push_panel(app, "tiroSetEngine", engine_dict(&ctx));
-}
-
-/// Latch the GPU unavailable (dead worker seen by the watcher); the
-/// periodic re-probe in `resolve_target` can lift it later.
-pub fn latch_gpu_off(ctx: &AppCtx) {
-    ctx.gpu_ok.store(false, Ordering::SeqCst);
-}
-
-/// Watcher-tick check: does the live engine already serve the policy's
-/// target device AND the configured model? An EMPTY
-/// engine (failed load -> "Model not ready" per take) is deliberately
-/// in-policy while its device matches, exactly like the old device-only
-/// check: the watcher must not become a 20-second retry loop hammering
-/// model downloads after a failed load. Blocking-locks the engine —
-/// background threads only (LOCK LAW above).
-pub fn engine_in_policy(ctx: &AppCtx, target: &str) -> bool {
-    let (want, _) = desired_model(ctx);
-    let engine = lock(&ctx.engine);
-    if engine.worker.is_none() && engine.transcriber.is_none() {
-        return engine.device == target;
+    if !live && !standby {
+        // Brought up outside a take (first download of the model): do not
+        // leave the worker holding the card.
+        release_gpu(app);
     }
-    engine.device == target
-        && engine.model_name == want
-        && match target {
-            "gpu" => engine.worker.as_ref().is_some_and(|w| w.alive()),
-            _ => engine.transcriber.is_some(),
-        }
 }
 
 /// Tear down whatever serves right now — worker stopped (immediately if a
@@ -915,8 +1000,9 @@ fn play(ctx: &AppCtx, name: &str) {
     cues::play_cue(&lock(&ctx.cfg), name);
 }
 
-/// Bring up the engine for the resolved target in the background (startup),
-/// then push the engine chip. Failures leave the engine empty -> "Model not
+/// Set the engine up for the resolved target in the background (startup),
+/// then push the engine chip. The CPU model loads here; the GPU only arms
+/// (`ensure_device`). Failures leave the engine empty -> "Model not
 /// ready" on use, like the original.
 pub fn boot_engine(app: AppHandle) {
     std::thread::spawn(move || {
@@ -944,6 +1030,9 @@ pub fn toggle_record(app: &AppHandle) {
     }
     stop_recording(app, &ctx, false);
     ctx.busy.store(false, Ordering::SeqCst);
+    // A take too short to transcribe ends right here, with the worker
+    // already warmed for it; a real one keeps it (`in_use`).
+    release_gpu(app);
 }
 
 /// The paste hotkey ("put my words here"). The key that FINISHES a take
@@ -974,6 +1063,7 @@ pub fn paste_take(app: &AppHandle) {
         }
         stop_recording(app, &ctx, true);
         ctx.busy.store(false, Ordering::SeqCst);
+        release_gpu(app);
         return;
     }
     if ctx.xscribing.load(Ordering::SeqCst) {
@@ -1044,6 +1134,7 @@ fn start_recording(app: &AppHandle, ctx: &AppCtx) {
             *lock(&ctx.active_mic) = name.clone();
             ctx.active_rate.store(rate as u64, Ordering::SeqCst);
             ctx.recording.store(true, Ordering::SeqCst);
+            warm_engine(app);
             play(ctx, "start");
             show_pill(app, ctx, "recording", None);
             start_level_pusher(app, ctx, meter);
@@ -1186,6 +1277,7 @@ fn begin_import(app: &AppHandle, ctx: &AppCtx) -> u64 {
     ctx.cancel_xscribe.store(false, Ordering::SeqCst);
     ctx.xscribing.store(true, Ordering::SeqCst);
     ctx.importing.store(true, Ordering::SeqCst);
+    warm_engine(app);
     show_pill(app, ctx, "transcribing", None);
     crate::set_tray_state(app, "transcribing");
     session
@@ -1229,6 +1321,7 @@ fn run_import_take(
                 arm_pill_hide(app, &ctx, 2000);
             }
             push_import(app, json!({ "phase": "error", "name": name, "error": e }));
+            release_gpu(app);
             return;
         }
     };
@@ -1258,6 +1351,7 @@ fn run_import_take(
         separate,
     );
     ctx.importing.store(false, Ordering::SeqCst);
+    release_gpu(app);
     let (phase, error) = match outcome {
         Outcome::Done => ("done", None),
         Outcome::Empty => ("error", Some("No speech found")),
@@ -1597,6 +1691,9 @@ fn transcribe_worker(
             Gpu(Option<Arc<GpuWorker>>),
             Cpu(Option<Arc<Transcriber>>),
         }
+        // The GPU worker runs only around takes; normally it came up while
+        // this one was being recorded.
+        ensure_live(&app);
         let (serving, mut model_name) = {
             let engine = lock(&ctx.engine);
             // The chip snapshot becomes this take's start-time truth
@@ -1871,6 +1968,10 @@ fn transcribe_worker(
         ctx.xscribing.store(false, Ordering::SeqCst);
     }
     finish(&app, &ctx, outcome, clean, rec, is_vault, session);
+    // The take is over: hand the graphics card back unless another take
+    // is already under way. (An import clears its own flag after this
+    // returns and releases there.)
+    release_gpu(&app);
     outcome
 }
 
@@ -1992,6 +2093,7 @@ pub fn cancel_record(app: &AppHandle) {
     hide_pill(app, &ctx);
     play(&ctx, "cancel");
     eprintln!("recording cancelled");
+    release_gpu(app);
 }
 
 #[cfg(test)]
@@ -2169,9 +2271,11 @@ mod lock_tests {
         assert_eq!(fallback_route(false, false, false, false), TeardownLoadCpu);
     }
 
-    /// D2: a teardown must flip the chip snapshot IMMEDIATELY — the owner
-    /// must never see "GPU"/the old model while the worker is dead and a
-    /// replacement load is still running.
+    /// D2: a teardown must refresh the chip snapshot IMMEDIATELY — the
+    /// owner must never see the old model while a replacement load is
+    /// still running. The device stays "gpu": the engine is still set to
+    /// serve from the graphics card, and no worker between takes is the
+    /// normal state, not a dead one.
     #[test]
     fn teardown_refreshes_the_chip_snapshot_at_once() {
         let ctx = AppCtx::new();
@@ -2180,16 +2284,14 @@ mod lock_tests {
             engine.model_name = "large-v3-turbo".into();
             engine.device = "gpu".into();
         }
-        // Seed the snapshot as if a live worker had been serving (a real
-        // one can't exist headlessly — refresh would see it dead).
         *lock(&ctx.status) = EngineStatus {
             model: "large-v3-turbo".into(),
             device: "gpu".into(),
         };
         teardown_engine(&ctx);
         let s = lock(&ctx.status).clone();
-        assert_eq!(s.device, "cpu", "dead worker must not read GPU");
         assert_eq!(s.model, "", "model falls back to the configured one");
+        assert_eq!(s.device, "gpu", "standing by for the next take");
     }
 
     /// When the engine lock is free, `engine_dict` must serve (and cache)
@@ -2205,26 +2307,33 @@ mod lock_tests {
         assert_eq!(lock(&ctx.status).model, "base.en", "snapshot refreshed");
     }
 
-    /// The watcher's in-policy check: an EMPTY engine with a matching
-    /// device is left alone (the old device-only semantics — no 20 s
-    /// download-retry loop), while a loaded engine serving the wrong model
-    /// reads out-of-policy so a model change can be applied in place.
+    /// The GPU worker may only be released when nothing records,
+    /// transcribes or imports: each of those flags alone keeps it.
     #[test]
-    fn engine_in_policy_keeps_the_empty_engine_semantics() {
+    fn worker_is_in_use_through_every_stage_of_a_take() {
         let ctx = AppCtx::new();
-        // empty engine, device matches target -> in policy (left alone)
-        assert!(engine_in_policy(&ctx, "cpu"));
-        // empty engine, target flipped -> out of policy (watcher acts)
-        assert!(!engine_in_policy(&ctx, "gpu"));
-        // loaded engine serving some model: policy compares the model too
+        assert!(!in_use(&ctx), "idle app holds nothing");
+        for flag in [&ctx.recording, &ctx.busy, &ctx.xscribing, &ctx.importing] {
+            flag.store(true, Ordering::SeqCst);
+            assert!(in_use(&ctx));
+            flag.store(false, Ordering::SeqCst);
+        }
+        assert!(!in_use(&ctx));
+    }
+
+    /// An armed GPU engine without a worker is the idle state and reads
+    /// "GPU"; the CPU engine reads "CPU".
+    #[test]
+    fn chip_reads_gpu_while_standing_by() {
+        let ctx = AppCtx::new();
         {
             let mut engine = lock(&ctx.engine);
-            engine.transcriber = None; // (a real Transcriber needs a model file)
-            engine.model_name = "definitely-not-configured".into();
-            engine.device = "cpu".into();
+            engine.model_name = "base.en".into();
+            engine.device = "gpu".into();
         }
-        // still "empty" (no transcriber), so device-only rule applies
-        assert!(engine_in_policy(&ctx, "cpu"));
+        assert_eq!(engine_dict(&ctx)["device"], "GPU");
+        lock(&ctx.engine).device = "cpu".into();
+        assert_eq!(engine_dict(&ctx)["device"], "CPU");
     }
 
     /// The exit path (`stop_worker`, main thread via tray Restart/Quit)

@@ -246,13 +246,12 @@ fn cancel_download(name: String) -> Value {
     api::cancel_download(&name)
 }
 
-/// The 20 s engine watcher: crash recovery for the GPU worker (a worker
-/// that died on its own is latched off and the engine steered to CPU; a
-/// later re-probe may bring it back) plus the policy reconcile after a
-/// settings change, and the theme poll (on Linux tao emits OS ThemeChanged
-/// with a dummy window id that never reaches on_window_event). This tick
-/// no longer samples the power source: the engine does not switch on
-/// AC/battery any more (see `hw::policy`).
+/// The 20 s background tick: the theme poll (on Linux tao emits OS
+/// ThemeChanged with a dummy window id that never reaches on_window_event)
+/// and a backstop that stops a GPU worker nothing is using. The engine no
+/// longer needs watching: the worker is started for a take and stopped
+/// after it (`flow::ensure_device`), so there is no long-lived child to
+/// find dead, and no power source to follow (see `hw::policy`).
 fn engine_watcher(app: tauri::AppHandle) {
     use tauri::Manager;
     std::thread::spawn(move || {
@@ -260,21 +259,7 @@ fn engine_watcher(app: tauri::AppHandle) {
         loop {
             std::thread::sleep(std::time::Duration::from_secs(20));
             let ctx = app.state::<flow::AppCtx>();
-            // If the GPU worker died on its own (crash / driver reset), don't
-            // keep claiming GPU: latch it off so resolve_target steers to CPU
-            // below; the periodic re-probe allows a respawn later.
-            {
-                let engine = flow::lock(&ctx.engine);
-                if engine.device == "gpu" && !engine.worker.as_ref().is_some_and(|w| w.alive()) {
-                    eprintln!("engine: GPU worker died unexpectedly; latching GPU off");
-                    flow::latch_gpu_off(&ctx);
-                }
-            }
-            let target = flow::resolve_target(&ctx);
-            if !flow::engine_in_policy(&ctx, target) {
-                eprintln!("engine: switching to {target}");
-                flow::ensure_device(&app, target); // kills/spawns; pushes the chip
-            }
+            flow::release_gpu_now(&app);
             let eff = {
                 // snapshot then drop the lock: effective_theme can shell
                 // out to the portal (dbus-send)
