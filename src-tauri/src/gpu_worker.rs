@@ -122,6 +122,13 @@ struct Opts {
     /// whisper.cpp GPU/IGPU-counted device index (multi-GPU machines);
     /// 0 — the first usable device — when absent or unparseable.
     gpu_device: i32,
+    /// The chosen device by name. Wins over `gpu_device` when a device of
+    /// that name exists: the order devices are listed in is not stable
+    /// between processes (the Vulkan loader on a hybrid laptop sorts them
+    /// by the OS's current adapter preference), so an index taken from an
+    /// earlier listing can name the other card by the time this process
+    /// starts.
+    gpu_device_name: Option<String>,
 }
 
 /// Tiny manual parse: an arg error must produce a JSON failure line on
@@ -133,6 +140,7 @@ fn parse_args(argv: &[String]) -> Opts {
         device: "gpu".into(),
         compute_type: "int8".into(),
         gpu_device: 0,
+        gpu_device_name: None,
     };
     let mut i = 0;
     while i < argv.len() {
@@ -155,6 +163,10 @@ fn parse_args(argv: &[String]) -> Opts {
             }
             "--gpu-device" if i + 1 < argv.len() => {
                 opts.gpu_device = argv[i + 1].parse().unwrap_or(0);
+                i += 2;
+            }
+            "--gpu-device-name" if i + 1 < argv.len() => {
+                opts.gpu_device_name = Some(argv[i + 1].clone());
                 i += 2;
             }
             _ => i += 1,
@@ -184,12 +196,59 @@ fn load(opts: &Opts) -> Result<Transcriber, String> {
             None
         }
     };
-    let t = Transcriber::load_on(&model_path, vad_path, use_gpu, opts.gpu_device)?;
+    let gpu_device = if use_gpu {
+        device_index(opts)
+    } else {
+        opts.gpu_device
+    };
+    let t = Transcriber::load_on(&model_path, vad_path, use_gpu, gpu_device)?;
     // Warm-up on 1 s of silence: pays kernel/pipeline init NOW instead of
     // on the first real dictation, and proves the device works before we
     // claim readiness.
     t.warm_up()?;
     Ok(t)
+}
+
+/// The device index to load on: the named device as THIS process lists
+/// it, else the index the parent passed.
+fn device_index(opts: &Opts) -> i32 {
+    let Some(name) = opts.gpu_device_name.as_deref().filter(|n| !n.is_empty()) else {
+        return opts.gpu_device;
+    };
+    let devices = crate::hw::enum_devices_in_process();
+    match pick_device(&devices, name, opts.gpu_device) {
+        Some(index) => {
+            if index != opts.gpu_device {
+                log(&format!(
+                    "device {name:?} is index {index} here, not {}; following the name",
+                    opts.gpu_device
+                ));
+            }
+            index
+        }
+        None => {
+            log(&format!(
+                "device {name:?} not listed; using index {}",
+                opts.gpu_device
+            ));
+            opts.gpu_device
+        }
+    }
+}
+
+/// Index of the device called `name`. Two identical cards share a name:
+/// then the passed index decides, when it is one of them.
+fn pick_device(devices: &[crate::hw::GpuDevice], name: &str, index: i32) -> Option<i32> {
+    let named: Vec<usize> = devices
+        .iter()
+        .filter(|d| d.name == name)
+        .map(|d| d.index)
+        .collect();
+    let chosen = match usize::try_from(index) {
+        Ok(passed) if named.contains(&passed) => passed,
+        _ => *named.first()?,
+    };
+    i32::try_from(chosen).ok()
 }
 
 /// Entry point for `tiro-gpu-worker --gpu-worker ...`; returns the process
@@ -271,4 +330,41 @@ pub fn run(argv: &[String]) -> i32 {
     }
     log("exiting (stdin closed)");
     0
+}
+
+#[cfg(test)]
+mod device_tests {
+    use super::pick_device;
+    use crate::hw::GpuDevice;
+
+    fn dev(index: usize, name: &str) -> GpuDevice {
+        GpuDevice {
+            index,
+            name: name.into(),
+            kind: "discrete".into(),
+            vram_bytes: 0,
+        }
+    }
+
+    /// The listing order flips between processes on hybrid laptops: the
+    /// name decides, whatever index the parent remembered.
+    #[test]
+    fn the_name_wins_over_a_stale_index() {
+        let flipped = [dev(0, "AMD Radeon 780M"), dev(1, "NVIDIA RTX 4070")];
+        assert_eq!(pick_device(&flipped, "NVIDIA RTX 4070", 0), Some(1));
+        assert_eq!(pick_device(&flipped, "NVIDIA RTX 4070", 1), Some(1));
+        assert_eq!(pick_device(&flipped, "AMD Radeon 780M", 1), Some(0));
+        // unknown name: the caller falls back to the index it was given
+        assert_eq!(pick_device(&flipped, "Gone", 1), None);
+        assert_eq!(pick_device(&[], "NVIDIA RTX 4070", 0), None);
+    }
+
+    /// Two identical cards: the passed index picks between them.
+    #[test]
+    fn twin_cards_keep_the_passed_index() {
+        let twins = [dev(0, "RTX 4090"), dev(1, "RTX 4090")];
+        assert_eq!(pick_device(&twins, "RTX 4090", 1), Some(1));
+        assert_eq!(pick_device(&twins, "RTX 4090", 0), Some(0));
+        assert_eq!(pick_device(&twins, "RTX 4090", 5), Some(0));
+    }
 }

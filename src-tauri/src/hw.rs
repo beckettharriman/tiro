@@ -161,7 +161,7 @@ fn print_devices(devices: &[GpuDevice]) -> i32 {
 /// `whisper_backend_init_gpu` does against `params.gpu_device`, so the
 /// reported `index` maps 1:1 onto the worker's device choice. Without the
 /// Vulkan feature ggml registers no GPU devices and this returns empty.
-fn enum_devices_in_process() -> Vec<GpuDevice> {
+pub(crate) fn enum_devices_in_process() -> Vec<GpuDevice> {
     use std::ffi::CStr;
     use whisper_rs::whisper_rs_sys as sys;
     let mut out = Vec::new();
@@ -316,6 +316,19 @@ pub fn default_gpu_index(gpus: &[GpuDevice]) -> usize {
         })
         .map(|g| g.index)
         .unwrap_or(0)
+}
+
+/// The name of the device at `index` in the startup listing ("" when it is
+/// not there). The worker is handed the name along with the index and
+/// follows the name, because the listing order can differ by the time it
+/// starts (see gpu_worker.rs).
+pub fn gpu_name(index: usize) -> String {
+    snapshot()
+        .gpus
+        .iter()
+        .find(|g| g.index == index)
+        .map(|g| g.name.clone())
+        .unwrap_or_default()
 }
 
 /// Resolve the configured device (stored as index + name so a hardware

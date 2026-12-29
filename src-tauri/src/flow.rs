@@ -529,7 +529,8 @@ fn bring_up(ctx: &AppCtx, target: &str) -> Engine {
         if let Some(note) = note {
             eprintln!("{note}");
         }
-        eprintln!("Starting GPU worker for '{model}' (device {gpu_device}) ...");
+        let gpu_name = hw::gpu_name(gpu_device);
+        eprintln!("Starting GPU worker for '{model}' ({gpu_name}) ...");
         let cached = models_dir
             .join(transcribe::model_file_name(&model, &compute_type))
             .exists();
@@ -544,6 +545,7 @@ fn bring_up(ctx: &AppCtx, target: &str) -> Engine {
             &compute_type,
             "gpu",
             gpu_device,
+            &gpu_name,
             timeout,
         ) {
             Ok(w) => {

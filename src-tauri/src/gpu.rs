@@ -189,6 +189,7 @@ impl GpuWorker {
         compute_type: &str,
         device: &str,
         gpu_device: usize,
+        gpu_name: &str,
         ready_timeout: Duration,
     ) -> Result<Self, String> {
         let mut cmd = worker_command()?;
@@ -204,6 +205,10 @@ impl GpuWorker {
             device,
             "--gpu-device",
             &gpu_device.to_string(),
+            // The name travels with the index: the worker lists the
+            // devices itself and follows the name (see gpu_worker.rs).
+            "--gpu-device-name",
+            gpu_name,
         ])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped());
@@ -492,6 +497,7 @@ pub fn gpu_test(wav: &str, device: &str) {
     } else {
         0
     };
+    let gpu_name = crate::hw::gpu_name(gpu_device);
     eprintln!(
         "{} samples @16k, spawning worker on {device} (device index {gpu_device}) ...",
         audio16.len()
@@ -507,6 +513,7 @@ pub fn gpu_test(wav: &str, device: &str) {
         "int8",
         device,
         gpu_device,
+        &gpu_name,
         READY_TIMEOUT_DOWNLOAD,
     ) {
         Ok(w) => w,

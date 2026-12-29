@@ -289,6 +289,7 @@ pub fn transcribe_file_cli(args: &[String], at: usize) {
             &compute_type,
             "gpu",
             gpu_device,
+            &crate::hw::gpu_name(gpu_device),
             crate::gpu::READY_TIMEOUT_DOWNLOAD,
         ) {
             Ok(w) => {
